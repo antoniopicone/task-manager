@@ -53,7 +53,10 @@ class Notification(unittest.TestCase):
         # Use real renderer, but mock both D-Bus clients.
         source = Path('/usr/share/icons/hicolor/128x128/apps/google-chrome.png')
         if not source.exists():
-            source = ROOT / 'preview.png'
+            made = tempfile.TemporaryDirectory()
+            self.addCleanup(made.cleanup)
+            source = Path(made.name) / 'icon.png'
+            subprocess.run(['magick', '-size', '128x128', 'xc:white', str(source)], check=True)
         actual_run = n.run
         def run(args):
             if args[0] == 'magick':

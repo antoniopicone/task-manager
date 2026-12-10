@@ -14,7 +14,6 @@
 var instances = []
 var owner = null
 var popupOpen = false
-var openMonitors = []
 
 function alive(inst) {
   try {
@@ -27,7 +26,6 @@ function alive(inst) {
 function register(inst) {
   if (instances.indexOf(inst) < 0) instances.push(inst)
   inst.popupOpen = popupOpen
-  inst.openMonitors = openMonitors.slice()
   return claim(inst)
 }
 
@@ -53,16 +51,5 @@ function setPopup(open) {
       continue
     }
     instances[i].popupOpen = popupOpen
-  }
-}
-
-function setMonitors(list) {
-  openMonitors = (list || []).slice()
-  for (var i = instances.length - 1; i >= 0; i--) {
-    if (!alive(instances[i])) {
-      instances.splice(i, 1)
-      continue
-    }
-    instances[i].openMonitors = openMonitors.slice()
   }
 }

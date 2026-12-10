@@ -1,0 +1,19 @@
+[Unit]
+Description=Governor di memoria del Task Manager
+PartOf=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+# compila il motore se la cache è stata svuotata (altrimenti non fa nulla)
+ExecStartPre=%h/.config/quickshell/taskmanager/bin/task-manager-build.sh
+ExecStart=%h/.config/quickshell/taskmanager/bin/task-manager-governor.sh
+# always: se il motore è già occupato esce con successo e va ritentato
+Restart=always
+RestartSec=10
+Slice=session.slice
+OOMPolicy=continue
+
+[Install]
+WantedBy=graphical-session.target

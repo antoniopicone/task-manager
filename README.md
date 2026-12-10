@@ -1,3 +1,33 @@
+# Task Manager per macish
+
+Fork di [avillagran/omarchy-task-manager](https://github.com/avillagran/omarchy-task-manager)
+(v0.4.0, licenza MIT) adattato a **macish**, una shell Quickshell su Hyprland.
+
+Rispetto all'originale:
+
+- gira da solo (`qs -c taskmanager`), con adattatori in `Commons/` e `Ui/` al posto di Omarchy;
+- colori e dimensioni di macish, interfaccia anche in italiano;
+- barra della RAM a segmenti per app, con legenda dei processi in background;
+- scorrimento con inerzia e rimbalzo;
+- gestione automatica della memoria come servizio utente (`task-manager-governor`);
+- tolti le schede GPU e FPS, i monitor grafici, il grafico di attività e i comandi solo-Omarchy;
+- nuova icona.
+
+## Installazione
+
+```sh
+./macish/install.sh              # aggiungere --governor per abilitare il servizio
+```
+
+Poi aggiungere la regola di `macish/hyprland.lua` e, se si vuole, il pulsante di
+`macish/ControlCenter.snippet.qml`.
+
+La palette in `Commons/Color.qml` è copiata dal tema di macish: se cambia quello, va aggiornata.
+
+---
+
+Segue il README originale, che descrive la versione per Omarchy.
+
 # Task Manager
 
 ![Processes tab: unified RAM bar, live memory governor HUD, apps and background groups with CPU sparklines, and smooth CPU/RAM/core activity graph](preview.png)

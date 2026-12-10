@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -50,7 +51,7 @@ def choose_monitor(monitors, cursor, window):
 
 def place(ipc, width, height):
     clients = ipc.hypr_query('clients') or []
-    window = next((w for w in clients[:1024] if w.get('initialTitle') == 'Omarchy Task Manager'), None)
+    window = next((w for w in clients[:1024] if w.get('initialTitle') == 'Task Manager'), None)
     monitors = (ipc.hypr_query('monitors') or [])[:64]
     if not window or not monitors or not ipc.valid_address(window.get('address')):
         return 75
@@ -58,9 +59,12 @@ def place(ipc, width, height):
     name = monitor.get('name', '')
     if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', name):
         return 75
-    rect = bounds(monitor, width, height)
+    # macish: la finestra usa QT_SCALE_FACTOR, quindi le misure di QML vanno
+    # moltiplicate per Hyprland e divise di nuovo quando tornano a QML.
+    zoom = max(.5, min(3, number(os.environ.get('QT_SCALE_FACTOR'), 1)))
+    rect = bounds(monitor, number(width, 560) * zoom, number(height, 640) * zoom)
     # Let QML clamp its minimum size too, before the next bounded retry.
-    print(json.dumps(rect), flush=True)
+    print(json.dumps(dict(rect, w=int(rect['w'] / zoom), h=int(rect['h'] / zoom))), flush=True)
     selector = 'address:' + window['address']
     commands = [
         'hl.dsp.window.move({ monitor = "%s", window = "%s" })' % (name, selector),

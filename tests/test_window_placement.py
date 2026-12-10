@@ -40,7 +40,7 @@ class Placement(unittest.TestCase):
         self.assertEqual(p.choose_monitor(monitors,{}, {'monitor':1})['id'],1)
 
     def fake_ipc(self, after=None):
-        first={'initialTitle':'Omarchy Task Manager','address':'0xabc','monitor':0,'floating':False,
+        first={'initialTitle':'Task Manager','address':'0xabc','monitor':0,'floating':False,
                'at':[-2,-2],'size':[1920,1080]}
         final=dict(first,floating=True,at=[680,233],size=[560,640]) if after is None else after
         ipc=Mock(); count=[0]

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Task Manager
+GenericName=Gestione attività
+Comment=Processi, GPU e FPS; mette in pausa o chiude le app
+Exec=@HOME@/.local/bin/task-manager
+Icon=io.github.antoniopicone.TaskManager
+Categories=System;Monitor;
+Keywords=processi;memoria;ram;cpu;kill;attività;

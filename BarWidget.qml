@@ -179,31 +179,6 @@ BarWidget {
     }
     return lines.join("\n")
   }
-  property var openMonitors: []
-  property bool monitorsDrawerOpen: false
-  readonly property bool monitorsOpen: root.openMonitors.length > 0
-  readonly property var monitorModes: ["rings", "pulse", "cores", "horizon", "dial", "matrix", "orbit", "strata"]
-  function toggleMonitor(style) {
-    var m = (root.monitorModes.indexOf(style) >= 0) ? style : "rings"
-    var cur = root.openMonitors.slice()
-    var idx = cur.indexOf(m)
-    if (idx >= 0) cur.splice(idx, 1)
-    else cur.push(m)
-    Shared.setMonitors(cur)
-  }
-  function closeMonitor(style) {
-    var idx = root.openMonitors.indexOf(style)
-    if (idx < 0) return
-    var cur = root.openMonitors.slice()
-    cur.splice(idx, 1)
-    Shared.setMonitors(cur)
-  }
-  onOpenMonitorsChanged: {
-    if (root.veilOwner && root.monitorsOpen) {
-      root.refreshHistory()
-      root.refresh()
-    }
-  }
   property real dismissedAt: 0
   // Popup visibility is SHARED across instances in memory (Shared.js). The
   // shell preloads a ghost BarWidget instance and its IpcHandler/open()
@@ -216,7 +191,17 @@ BarWidget {
     Quickshell.execDetached([root.binPath, "popup", opened ? "1" : "0"])
   }
   property bool pinned: false
-  property var prefs: ({})
+  // Lette subito dal file: la finestra nasce già alla misura salvata, invece di
+  // aprirsi a quella predefinita e stringersi quando arriva la prima lettura.
+  FileView {
+    id: prefsFile
+    path: Quickshell.env("HOME") + "/.local/state/omarchy-task-manager/prefs.json"
+    blockLoading: true
+    printErrors: false
+  }
+  property var prefs: {
+    try { return JSON.parse(prefsFile.text()) || {} } catch (e) { return {} }
+  }
   property var hist: ({})
   property real cpuNow: 0.0
   property real memNow: 0.0
@@ -328,7 +313,7 @@ BarWidget {
   property string iconFont: "JetBrainsMono Nerd Font"
   // Font Awesome glyphs (F0AE/F2DB/F1B3/F013/F161...) live in FiraCode NF,
   // not JetBrainsMono — the bar pill icons use it directly, no fallback.
-  property string faFont: "FiraCode Nerd Font"
+  property string faFont: "JetBrainsMono Nerd Font"
 
   // Bar pill display mode: "off" (icon only) / "numbers" / "numbers+graph".
   // Legacy boolean barStats maps to off/numbers.
@@ -361,17 +346,6 @@ BarWidget {
     var order = ["auto", "freeze", "off"]
     setPref("anrMode", order[(order.indexOf(root.anrMode) + 1) % order.length])
   }
-
-  // Visual monitor window appearance (shared across all visual monitor windows).
-  readonly property string monitorSurface: {
-    var s = root.prefs["monitorSurface"]
-    return (s === "solid" || s === "clear") ? s : "glass"
-  }
-  function cycleMonitorSurface() {
-    var order = ["glass", "solid", "clear"]
-    setPref("monitorSurface", order[(order.indexOf(root.monitorSurface) + 1) % order.length])
-  }
-  readonly property bool monitorLabels: root.pref("monitorLabels", true) === true
 
   // Card geometry, persisted across sessions.
   property int cardW: parseInt(root.prefs["cardW"] || "560") || 560
@@ -522,6 +496,8 @@ BarWidget {
     property string name: ""
     property bool dim: false
     property int size: 20
+    // sopra un segmento pieno il riquadro con l'iniziale va invertito
+    property bool solid: false
     implicitWidth: size
     implicitHeight: size
     Layout.alignment: Qt.AlignVCenter
@@ -541,7 +517,8 @@ BarWidget {
       anchors.fill: parent
       visible: aiImg.status !== Image.Ready
       radius: 5
-      color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, ai.dim ? 0.10 : 0.22)
+      color: ai.solid ? Color.popups.background
+                      : Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, ai.dim ? 0.10 : 0.22)
       Text {
         textFormat: Text.PlainText
         anchors.centerIn: parent
@@ -675,7 +652,7 @@ BarWidget {
     // Slow cadence is 3s (state scan costs ~30ms): the watchdog's
     // auto-freeze must surface as a veil almost immediately, not up to
     // 15s later.
-    interval: (root.popupOpen || root.frozenCount > 0 || (root.veilOwner && root.monitorsOpen)) ? 2000 : 3000
+    interval: (root.popupOpen || root.frozenCount > 0) ? 2000 : 3000
     repeat: true
     running: true
     onTriggered: root.refresh()
@@ -683,106 +660,13 @@ BarWidget {
 
   // History poll: while the popup is open, the bar shows the mini graph, OR the owner has a visual monitor open.
   Timer {
-    interval: (root.veilOwner && root.monitorsOpen) ? 1500 : 2000
+    interval: 2000
     repeat: true
-    running: root.popupOpen || root.barMode === "graph" || (root.veilOwner && root.monitorsOpen)
+    running: root.popupOpen || root.barMode === "graph"
     onTriggered: root.refreshHistory()
   }
 
-  // --- GPUs tab state & on-demand 1s poll (zero idle overhead when closed or on other tabs) ---
-  property string activeTab: "processes"   // "processes" | "gpus" | "fps"
-  property var gpusData: []
-  property var gpuProcsData: []
-  property var gpuHistory: ({})
-  property string selectedGpuId: ""
-  property bool gpuLoading: false
-  property int gpuSampleSeq: 0
-
-  Timer {
-    id: gpuTimer
-    interval: 1000
-    repeat: true
-    running: root.popupOpen && !root.prefsOpen && root.activeTab === "gpus"
-    onTriggered: root.refreshGpus()
-  }
-
-  Process {
-    id: gpuProc
-    command: root.capped(root.capJson, 6, [root.binPath, "gpus"])
-    running: false
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        root.gpuLoading = false
-        try {
-          var d = JSON.parse(root.clip(text, root.capJson) || "{}")
-          var gs = Array.isArray(d.gpus) ? d.gpus : []
-          var ps = Array.isArray(d.procs) ? d.procs : []
-          root.gpusData = gs
-          root.gpuProcsData = ps
-          if (gs.length > 0) {
-            var found = false
-            for (var i = 0; i < gs.length; i++) {
-              if (gs[i].id === root.selectedGpuId) { found = true; break }
-            }
-            if (!found) root.selectedGpuId = gs[0].id
-            var histCopy = Object.assign({}, root.gpuHistory)
-            for (var j = 0; j < gs.length; j++) {
-              var g = gs[j]
-              var prev = histCopy[g.id] || {}
-              var mp = (g.mem_total_mb > 0) ? Math.min(100, (g.mem_used_mb || 0) * 100 / g.mem_total_mb) : 0
-              histCopy[g.id] = {
-                util: root.gpuHistPush(prev.util, g.util_pct),
-                mem: root.gpuHistPush(prev.mem, mp),
-                power: root.gpuHistPush(prev.power, g.power_w),
-                temp: root.gpuHistPush(prev.temp, g.temp_c),
-                fan: root.gpuHistPush(prev.fan, g.fan_pct),
-                jobs: root.gpuHistPush(prev.jobs, g.jobs_per_s),
-                clock: root.gpuHistPush(prev.clock, g.clock_mhz)
-              }
-            }
-            root.gpuHistory = histCopy
-            root.gpuSampleSeq = root.gpuSampleSeq + 1
-          }
-        } catch (e) {}
-      }
-    }
-    onExited: root.gpuLoading = false
-  }
-
-  // Ring buffer behind the GPU graphs and KPI sparklines (+1 extra sample so
-  // the oldest point scrolls cleanly off the left edge during conveyor glide).
-  readonly property int gpuHistSlots: 60
-  function gpuHistPush(arr, v) {
-    var out = arr ? arr.slice() : []
-    out.push(v || 0)
-    if (out.length > root.gpuHistSlots + 1) out.shift()
-    return out
-  }
-  // Busiest GPU of the last poll (live badge on the GPUs tab).
-  readonly property real gpuPeakPct: {
-    var m = 0
-    for (var i = 0; i < root.gpusData.length; i++) m = Math.max(m, root.gpusData[i].util_pct || 0)
-    return m
-  }
-  // Step the selected GPU with the arrow keys (2+ GPUs).
-  function cycleGpu(step) {
-    var n = root.gpusData.length
-    if (n < 2) return
-    var idx = 0
-    for (var i = 0; i < n; i++) if (root.gpusData[i].id === root.selectedGpuId) { idx = i; break }
-    root.selectedGpuId = root.gpusData[(idx + step + n) % n].id
-  }
-
-  function refreshGpus() {
-    if (!root.engineReady || gpuProc.running) return
-    if (root.gpusData.length === 0) root.gpuLoading = true
-    gpuProc.running = true
-  }
-
-  onActiveTabChanged: {
-    if (root.popupOpen && root.activeTab === "gpus") root.refreshGpus()
-  }
+  readonly property string activeTab: "processes"
 
   // Delayed refresh after an action so cgroup/compositor state settles.
   Timer {
@@ -1032,6 +916,27 @@ BarWidget {
     return out
   }
 
+  // Avvisi chiusi con la x: nome -> quando. Su file, perché l'istanza esce
+  // appena la finestra si chiude.
+  FileView {
+    id: hiddenSugFile
+    path: Quickshell.env("HOME") + "/.local/state/omarchy-task-manager/hidden-hints.json"
+    blockLoading: true
+    printErrors: false
+  }
+  property var hiddenSug: {
+    try { return JSON.parse(hiddenSugFile.text()) || {} } catch (e) { return {} }
+  }
+  function sugHidden(name) {
+    return Date.now() - (root.hiddenSug[name] || 0) < 86400000
+  }
+  function hideSug(name) {
+    var h = Object.assign({}, root.hiddenSug)
+    h[name] = Date.now()
+    root.hiddenSug = h
+    hiddenSugFile.setText(JSON.stringify(h))
+  }
+
   // Engine hints carry their numbers; the words come from i18n.json so
   // they follow the card's language. "text" is the English fallback.
   function sugText(sg) {
@@ -1207,10 +1112,84 @@ BarWidget {
   // "rust" or "python": which engine answered the last scan.
   property string engineKind: ""
   property int memUsedPct: 0
+
+  // Segmenti della barra RAM: {name, cls, mb, x, w, other, bg, tint}; x e w sono
+  // frazioni della barra. I processi dello stesso cgroup di un'app contano con
+  // l'app; gli altri senza finestra sono "in background" (bg), hanno un colore
+  // proprio e compaiono nella legenda sotto la barra.
+  readonly property var ramBgColors: Color.dark
+      ? ["#7FB2E5", "#B7A1E8", "#74CDB4", "#E3BF72", "#E29BB5", "#A9C77A"]
+      : ["#2F6492", "#654E9E", "#23715C", "#80601A", "#97456A", "#55742A"]
+  readonly property var ramSegments: {
+    var total = root.memTotalMb
+    var used = total - root.memAvailMb
+    if (total <= 0 || used <= 0) return []
+    var rows = [], byKey = {}
+    function add(p, isApp) {
+      var key = (p.unit && p.unit.length > 0) ? p.unit : "pid" + p.pid
+      var r = byKey[key]
+      // due app distinte nello stesso cgroup restano separate
+      if (r && isApp) { key += ":" + p.pid; r = null }
+      if (!r) {
+        r = byKey[key] = { name: p.name || "?", cls: p["class"] || "", mb: 0, other: false, bg: !isApp, tint: 0 }
+        rows.push(r)
+      }
+      r.mb += p.rss_mb || 0
+    }
+    var i
+    for (i = 0; i < root.allApps.length; i++) add(root.allApps[i], true)
+    for (i = 0; i < root.allBackground.length; i++) add(root.allBackground[i], false)
+    rows.sort(function(a, b) { return b.mb - a.mb })
+    // soglia più bassa per il background, così la legenda dice qualcosa
+    var top = rows.filter(function(r) { return r.mb >= total * (r.bg ? 0.015 : 0.025) }).slice(0, 7)
+    // prima le app, poi il background
+    top.sort(function(a, b) { return a.bg !== b.bg ? (a.bg ? 1 : -1) : b.mb - a.mb })
+    var tint = 0
+    for (i = 0; i < top.length; i++) if (top[i].bg) top[i].tint = tint++
+    var sum = 0
+    for (i = 0; i < top.length; i++) sum += top[i].mb
+    // La memoria condivisa è contata in più processi: la somma può superare il
+    // totale usato, e in quel caso i segmenti si stringono in proporzione.
+    var k = sum > used ? used / sum : 1
+    var x = 0
+    for (i = 0; i < top.length; i++) {
+      top[i].x = x
+      top[i].w = top[i].mb * k / total
+      x += top[i].w
+    }
+    var rest = used - sum * k
+    if (rest > total * 0.005)
+      top.push({ name: root.tr("ramOther"), cls: "", mb: rest, x: x, w: rest / total, other: true })
+    return top
+  }
+
+  // Legenda: i segmenti in background, più il totale di quelli troppo piccoli
+  // per averne uno.
+  readonly property var ramLegend: {
+    var shown = root.ramSegments.filter(function(d) { return d.bg })
+    var apps = {}
+    for (var i = 0; i < root.allApps.length; i++) if (root.allApps[i].unit) apps[root.allApps[i].unit] = true
+    var all = 0, count = 0
+    for (i = 0; i < root.allBackground.length; i++) {
+      var p = root.allBackground[i]
+      if (p.unit && apps[p.unit]) continue
+      all += p.rss_mb || 0
+      count++
+    }
+    var inBar = 0
+    for (i = 0; i < shown.length; i++) inBar += shown[i].mb
+    var out = shown.map(function(d) { return { name: d.name, mb: d.mb, tint: d.tint, rest: false } })
+    if (count > shown.length && all - inBar > 0)
+      out.push({ name: root.tr("ramBgRest"), mb: all - inBar, tint: -1, rest: true })
+    return out
+  }
+
   property int swapTotalMb: 0
   property bool scanBrief: false
   property bool rescanWanted: false
   function refresh() {
+    // niente aggiornamenti a metà di uno scorrimento: arrivano al giro dopo
+    if (listKinetic.busy) return
     if (scanProc.running) { root.rescanWanted = true; return }
     root.scanBrief = !root.popupOpen
     scanProc.running = true
@@ -1322,7 +1301,6 @@ BarWidget {
       if (!root.veilOwner) root.veilOwner = Shared.claim(root)
       root.refresh()
       root.refreshHistory()
-      if (root.activeTab === "gpus") root.refreshGpus()
       root.readKeybind()
       root.selIdx = (root.apps.length + root.background.length) ? 0 : -1
       Qt.callLater(function() { if (root.popupOpen) card.forceActiveFocus() })
@@ -1362,35 +1340,13 @@ BarWidget {
       if (root.prefsOpen) { root.prefsOpen = false } else { root.closePopup() }
       ev.accepted = true; return
     }
-    if (ev.key === Qt.Key_R) {
-      if (root.activeTab === "fps") fpsTabView.refreshHypr()
-      else {
-        root.refresh()
-        if (root.activeTab === "gpus") root.refreshGpus()
-      }
-      ev.accepted = true; return
-    }
-    if (ev.key === Qt.Key_1 && !root.prefsOpen) { root.activeTab = "processes"; ev.accepted = true; return }
-    if (ev.key === Qt.Key_2 && !root.prefsOpen) { root.activeTab = "gpus"; ev.accepted = true; return }
-    if (ev.key === Qt.Key_3 && !root.prefsOpen) { root.activeTab = "fps"; ev.accepted = true; return }
-    if (ev.key === Qt.Key_Tab && !root.prefsOpen) {
-      root.activeTab = (root.activeTab === "processes") ? "gpus"
-                       : (root.activeTab === "gpus" ? "fps" : "processes")
-      ev.accepted = true; return
-    }
+    if (ev.key === Qt.Key_R) { root.refresh(); ev.accepted = true; return }
     if (ev.key === Qt.Key_O) {
       root.prefsOpen = !root.prefsOpen
       if (root.prefsOpen) root.readKeybind()
       ev.accepted = true; return
     }
-    if (root.activeTab === "gpus" && !root.prefsOpen
-        && (ev.key === Qt.Key_Left || ev.key === Qt.Key_Right)) {
-      root.cycleGpu(ev.key === Qt.Key_Right ? 1 : -1)
-      ev.accepted = true; return
-    }
     if (root.activeTab !== "processes") return
-    if (ev.key === Qt.Key_G) { root.setPref("showGraphs", !root.pref("showGraphs", true)); ev.accepted = true; return }
-    if (ev.key === Qt.Key_D) { root.setPref("graphDetail", !root.pref("graphDetail", false)); ev.accepted = true; return }
     if (ev.key === Qt.Key_B) { root.cycleBarMode(); ev.accepted = true; return }
     var na = root.apps.length
     var n = na + root.background.length
@@ -1452,9 +1408,7 @@ BarWidget {
     function close(): void { root.closePopup() }
     function hide(): void { root.closePopup() }
     function toggle(): void { root.writePopupState(!root.popupOpen) }
-    function monitor(style: string): void { root.toggleMonitor(style) }
     function tab(name: string): void {
-      root.activeTab = (name === "gpus" || name === "fps") ? name : "processes"
       root.prefsOpen = false
       root.writePopupState(true)
     }
@@ -1537,10 +1491,27 @@ BarWidget {
   // `--lifeline` makes the engine release every limit it set and resume
   // everything it paused as soon as the shell (its stdin) goes away.
   property bool watchDead: false
+  readonly property bool watchdogOn: root.pref("watchdog", false)
+  onWatchdogOnChanged: {
+    if (watchProc.running) root.watchDead = true
+    // il servizio legge la scelta all'avvio (dopo che la preferenza è salvata)
+    governorRestart.restart()
+  }
+  Timer {
+    id: governorRestart
+    interval: 1000
+    onTriggered: Quickshell.execDetached(["systemctl", "--user", "try-restart", "task-manager-governor.service"])
+  }
   Process {
     id: watchProc
-    running: root.veilOwner && root.engineSettled && !root.watchDead && root.pref("watchdog", true)
-    command: [root.binPath, "watch", "--lifeline"]
+    running: root.veilOwner && root.engineSettled && !root.watchDead
+    // Se il governor è installato come servizio, il motore è suo: qui niente.
+    command: ["sh", "-c", "systemctl --user is-enabled -q task-manager-governor.service && exit 0; exec \"$@\"",
+              "sh", root.binPath, "watch", "--lifeline"]
+    // macish: watch gira sempre, perché raccoglie CPU e storico. A watchdog
+    // spento le soglie sono a zero: misura soltanto, non mette in pausa nulla.
+    environment: root.watchdogOn ? ({})
+                 : ({ "TM_MAX_FREEZE": "0", "TM_CRIT_AVAIL_PCT": "0", "TM_CRIT_CPU_PCT": "0" })
     stdinEnabled: true
     onExited: {
       root.watchDead = true
@@ -1600,45 +1571,6 @@ BarWidget {
   property int veilSyncGen: 0        // syncs started
   property int veilPlacedGen: 0      // the start generation of the last result
   property int veilSyncRunGen: 0     // the start generation of the running sync
-
-  // --- "Free RAM": one bounded reclaim sweep (engine `reclaim`) ----------
-  // Pushes idle memory of background/unfocused leaves to zram/swap; never
-  // touches the focused app. The result shows as a short "−N MB" toast.
-  property string freeRamToast: ""
-  property bool freeRamToastError: false
-  function freeRam() {
-    if (freeRamProc.running || !root.engineSettled) return
-    root.freeRamToast = ""
-    root.freeRamToastError = false
-    freeRamProc.running = true
-  }
-  Process {
-    id: freeRamProc
-    command: root.capped(root.capSmall, 10, [root.binPath, "reclaim"])
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var mb = -1
-        try {
-          var r = JSON.parse(root.clip(text, root.capSmall) || "{}")
-          if (Number.isInteger(r.reclaimed_mb) && r.reclaimed_mb >= 0) mb = r.reclaimed_mb
-        } catch (e) {}
-        // No valid answer (engine failed, malformed output) is an error,
-        // never "nothing to free".
-        root.freeRamToastError = mb < 0
-        root.freeRamToast = mb > 0 ? root.trFmt("freeRamDone", Math.min(mb, 1048576))
-                          : mb === 0 ? root.tr("freeRamNone")
-                          : root.tr("freeRamError")
-        freeRamToastTimer.restart()
-        root.refresh()
-      }
-    }
-  }
-  Timer {
-    id: freeRamToastTimer
-    interval: 4000
-    onTriggered: root.freeRamToast = ""
-  }
 
   Variants {
     model: (root.veilOwner && root.veilsOn) ? root.frozenWinAddrs : []
@@ -1892,54 +1824,11 @@ BarWidget {
     }
   }
 
-  // 5 independent 100% visual system monitor windows (real Wayland toplevels,
-  // Vitro-ready). Static 5-slot model keeps every window's identity stable.
-  Variants {
-    model: root.monitorModes
-    delegate: SystemMonitorWindow {
-      required property string modelData
-      slotMode: modelData
-      viewMode: modelData
-      visible: root.veilOwner && root.openMonitors.indexOf(modelData) >= 0
-      surfaceMode: root.monitorSurface
-      showLabels: root.monitorLabels
-      cpuPct: root.cpuNow
-      memPct: root.memUsedPct
-      memAvailMb: root.memAvailMb
-      memTotalMb: root.memTotalMb
-      swapUsedMb: root.swapUsedMb
-      swapTotalMb: root.swapTotalMb
-      psiSome10: root.psiSome10
-      pressureCritical: root.pressureCritical
-      governorLevel: root.governorLevel
-      frozenCount: root.frozenCount
-      hist: root.hist
-      bgColor: Color.popups.background
-      textColor: Color.popups.text
-      accentColor: Color.accent
-      borderColor: Color.popups.border
-      uiFont: Style.font.family
-      monoFont: root.iconFont
-      modeLabels: ({
-        "rings": root.tr("monRings"),
-        "pulse": root.tr("monPulse"),
-        "cores": root.tr("monCores"),
-        "horizon": root.tr("monHorizon"),
-        "dial": root.tr("monDial"),
-        "matrix": root.tr("monMatrix"),
-        "orbit": root.tr("monOrbit"),
-        "strata": root.tr("monStrata")
-      })
-      onCloseRequested: root.closeMonitor(modelData)
-      onSurfaceCycled: function(nextSurface) { root.setPref("monitorSurface", nextSurface) }
-      onLabelsToggled: function(nextLabels) { root.setPref("monitorLabels", nextLabels) }
-    }
-  }
 
   // Native toplevel: the compositor owns moving/resizing across outputs.
   FloatingWindow {
     id: popupWin
-    title: "Omarchy Task Manager"
+    title: "Task Manager"
     visible: root.popupOpen && root.veilOwner
     implicitWidth: root.cardW
     implicitHeight: root.cardH
@@ -2021,7 +1910,6 @@ BarWidget {
 
     Rectangle {
       id: card
-      opacity: popupWin.placing ? 0 : 1
       width: popupWin.width
       height: popupWin.height
       // The compositor moves the toplevel; the card fills its content area.
@@ -2069,8 +1957,8 @@ BarWidget {
           readonly property real gap: Style.space(12)
           // Tabs lose their glyphs before anything overlaps.
           readonly property bool veryTight: hdrDrag.width < 340
-          // Title + switcher no longer fit side by side: keep only the mascot.
-          readonly property bool tight: hdrDrag.width < 20 + Style.space(8) + hdrTitle.implicitWidth
+          // Title + switcher no longer fit side by side: hide the title.
+          readonly property bool tight: root.prefsOpen && hdrDrag.width < hdrTitle.implicitWidth
                                                          + hdr.gap + viewSwitch.width + Style.space(8)
 
           RowLayout {
@@ -2091,17 +1979,6 @@ BarWidget {
                 id: hdrBrand
                 spacing: Style.space(8)
                 anchors.verticalCenter: parent.verticalCenter
-                // Brand mascot: themed with accent and timer-gated while hidden.
-                OmiFace {
-                  width: 20
-                  height: 20
-                  tint: Color.accent
-                  active: root.popupOpen
-                  cursorX: root.cursorX
-                  cursorY: root.cursorY
-                  cursorValid: root.cursorValid
-                  anchors.verticalCenter: parent.verticalCenter
-                }
                 Text {
                   textFormat: Text.PlainText
                   id: hdrTitle
@@ -2114,13 +1991,7 @@ BarWidget {
                 }
               }
             }
-            // Group 1: desktop actions (monitors, click-kill, shell reset).
-            IconBtn {
-              glyph: "\uF108"
-              active: root.monitorsDrawerOpen || root.monitorsOpen
-              hint: root.tr("monitorsHint")
-              onClicked: root.monitorsDrawerOpen = !root.monitorsDrawerOpen
-            }
+            // Group 1: desktop actions (click-kill).
             IconBtn {
               glyph: "\uF05B"
               hint: root.tr("killClickHint")
@@ -2128,6 +1999,7 @@ BarWidget {
             }
             IconBtn {
               id: shellResetBtn
+              visible: false  // macish: solo Omarchy
               glyph: root.forceArmed ? "\uF0E7" : "\uF021"
               danger: root.forceArmed
               hint: root.forceArmed ? root.tr("shellResetForceHint") : root.tr("shellResetHint")
@@ -2176,6 +2048,7 @@ BarWidget {
           // panel reads as its own mode rather than as a third tab.
           Rectangle {
             id: viewSwitch
+            visible: root.prefsOpen
             readonly property real slotMin: hdrBrand.width + hdr.gap
             readonly property real slotMax: hdrDrag.width - width - Style.space(8)
             // Card-centered while it fits; once the title has collapsed it
@@ -2183,100 +2056,13 @@ BarWidget {
             x: Math.round(Math.max(slotMin, Math.min(hdr.width / 2 - width / 2,
                                                      hdr.tight ? (slotMin + slotMax) / 2 : slotMax)))
             anchors.verticalCenter: parent.verticalCenter
-            width: (root.prefsOpen ? prefsCrumb.implicitWidth : tabRow.implicitWidth) + 4
+            width: prefsCrumb.implicitWidth + 4
             height: 28
             radius: Style.cornerRadius - 1
             color: root.dimText(0.05)
             border.width: 1
             border.color: root.dimText(0.13)
 
-            Row {
-              id: tabRow
-              visible: !root.prefsOpen
-              anchors.centerIn: parent
-              spacing: 2
-              Repeater {
-                model: 3
-                delegate: Rectangle {
-                  id: tabSeg
-                  required property int index
-                  readonly property string key: index === 0 ? "processes" : (index === 1 ? "gpus" : "fps")
-                  readonly property bool on: root.activeTab === key
-                  // Processes: paused-app count. GPUs: busiest GPU while the
-                  // tab is polling, else the GPU count once known (2+). FPS: live FPS while open.
-                  readonly property bool liveGpu: key === "gpus" && on && root.gpusData.length > 0
-                  readonly property bool liveFps: key === "fps" && on && fpsTabView.liveFps >= 1
-                  readonly property string badge: key === "processes"
-                                                  ? (root.frozenCount > 0 ? String(root.frozenCount) : "")
-                                                  : key === "gpus"
-                                                    ? (liveGpu ? Math.round(root.gpuPeakPct) + "%"
-                                                               : (root.gpusData.length > 1 ? String(root.gpusData.length) : ""))
-                                                    : (liveFps ? Math.round(fpsTabView.liveFps) + "" : "")
-                  readonly property color badgeTint: key === "processes" ? Color.warning
-                                                     : key === "gpus"
-                                                       ? (liveGpu ? root.usageColor(root.gpuPeakPct) : Color.popups.text)
-                                                       : (fpsTabView.liveFps >= fpsTabView.targetHz * 0.85 ? Color.accent
-                                                          : (fpsTabView.liveFps >= 55 ? Color.warning : Color.urgent))
-                  width: segRowTab.implicitWidth + (hdr.veryTight ? 14 : 20)
-                  height: 24
-                  radius: Style.cornerRadius - 3
-                  color: on ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.16)
-                            : (tabMa.containsMouse ? root.dimText(0.08) : "transparent")
-                  border.width: 1
-                  border.color: on ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.60) : "transparent"
-
-                  Row {
-                    id: segRowTab
-                    anchors.centerIn: parent
-                    spacing: 6
-                    Text {
-                      textFormat: Text.PlainText
-                      visible: !hdr.veryTight
-                      anchors.verticalCenter: parent.verticalCenter
-                      text: tabSeg.index === 0 ? "\uDB80\uDE79" : (tabSeg.index === 1 ? "\uDB82\uDCAE" : "\uDB81\uDCBF")
-                      color: tabSeg.on ? Color.accent : root.dimText(tabMa.containsMouse ? 0.85 : 0.55)
-                      font.family: root.iconFont
-                      font.pixelSize: Style.font.body
-                    }
-                    Text {
-                      textFormat: Text.PlainText
-                      anchors.verticalCenter: parent.verticalCenter
-                      text: tabSeg.index === 0 ? root.tr("tabProcesses")
-                            : (tabSeg.index === 1 ? root.tr("tabGpus") : "FPS")
-                      color: tabSeg.on ? Color.accent : root.dimText(tabMa.containsMouse ? 0.95 : 0.72)
-                      font.family: Style.font.family
-                      font.pixelSize: Style.font.caption
-                      font.bold: tabSeg.on
-                    }
-                    Rectangle {
-                      visible: tabSeg.badge !== ""
-                      anchors.verticalCenter: parent.verticalCenter
-                      width: Math.max(16, tabBadge.implicitWidth + 8)
-                      height: 15
-                      radius: 7.5
-                      color: Qt.rgba(tabSeg.badgeTint.r, tabSeg.badgeTint.g, tabSeg.badgeTint.b, 0.18)
-                      Text {
-                        id: tabBadge
-                        textFormat: Text.PlainText
-                        anchors.centerIn: parent
-                        text: tabSeg.badge
-                        color: tabSeg.badgeTint
-                        font.family: Style.font.family
-                        font.pixelSize: Style.font.caption - 2
-                        font.bold: true
-                      }
-                    }
-                  }
-                  MouseArea {
-                    id: tabMa
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: root.activeTab = tabSeg.key
-                  }
-                }
-              }
-            }
 
             Rectangle {
               id: prefsCrumb
@@ -2320,63 +2106,6 @@ BarWidget {
           }
         }
 
-        // Visual system monitors launcher strip (toggle independent 100% graphic windows).
-        Rectangle {
-          visible: root.monitorsDrawerOpen
-          Layout.fillWidth: true
-          implicitHeight: monCol.implicitHeight + Style.space(12)
-          radius: Style.cornerRadius - 2
-          color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.05)
-          border.width: 1
-          border.color: Qt.rgba(Color.popups.border.r, Color.popups.border.g, Color.popups.border.b, 0.6)
-
-          Column {
-            id: monCol
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.margins: Style.space(8)
-            spacing: Style.space(6)
-
-            RowLayout {
-              width: parent.width
-              spacing: Style.space(6)
-              Text {
-                textFormat: Text.PlainText
-                Layout.fillWidth: true
-                text: root.tr("monitorsTitle")
-                color: Qt.darker(Color.popups.text, 1.2)
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-                font.bold: true
-              }
-              Chip {
-                label: root.tr("monSurf_" + root.monitorSurface)
-                active: root.monitorSurface === "clear"
-                onClicked: root.cycleMonitorSurface()
-              }
-              Chip {
-                label: "#"
-                active: root.monitorLabels
-                onClicked: root.setPref("monitorLabels", !root.monitorLabels)
-              }
-            }
-
-            Flow {
-              width: parent.width
-              spacing: Style.space(6)
-              Repeater {
-                model: root.monitorModes
-                delegate: Chip {
-                  required property string modelData
-                  label: root.tr("mon_" + modelData)
-                  active: root.openMonitors.indexOf(modelData) >= 0
-                  onClicked: root.toggleMonitor(modelData)
-                }
-              }
-            }
-          }
-        }
 
         // Unified Memory + Live Governor HUD: fixed height (no layout jumps
         // under the cursor on 2s polls), stacked apps | cache | free bar,
@@ -2418,131 +2147,213 @@ BarWidget {
               tint: root.dimText(0.7)
               label: root.tr("engineLightTag")
             }
-            Pill {
-              visible: root.freeRamToast !== ""
-              tint: root.freeRamToastError ? Color.urgent : Color.accent
-              label: root.freeRamToast
-            }
-            Chip {
-              label: freeRamProc.running ? "…" : root.tr("freeRam")
-              active: freeRamProc.running
-              onClicked: root.freeRam()
-            }
           }
 
-          // Stacked 8px bar: active apps/anon | clean file/.text cache | free.
-          Rectangle {
+          // Barra della RAM: la parte usata è divisa nelle app che la occupano
+          // (icona e nome), poi "Altro", la cache dei file e lo spazio libero.
+          Item {
             id: ramBar
             Layout.fillWidth: true
-            Layout.preferredHeight: 8
-            implicitHeight: 8
-            radius: 4
-            clip: true
-            color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.12)
+            Layout.preferredHeight: 28
+            implicitHeight: 28
+            z: 10
+            property int hovered: -1
             readonly property real usedFrac: Math.max(0, Math.min(1, root.memUsedPct / 100))
             readonly property real cacheFrac: root.memTotalMb > 0
                                               ? Math.max(0, Math.min(1 - usedFrac, root.memFileCacheMb / root.memTotalMb))
                                               : 0
             Rectangle {
-              id: ramUsedSeg
-              x: 0
-              width: parent.width * ramBar.usedFrac
-              height: parent.height
-              radius: 4
-              color: root.usageColor(root.memUsedPct)
-              Behavior on width { NumberAnimation { duration: 250 } }
+              anchors.fill: parent
+              radius: 7
+              color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.10)
             }
             Rectangle {
               visible: ramBar.cacheFrac > 0.005
-              x: ramUsedSeg.width + 1
-              width: Math.max(0, parent.width * ramBar.cacheFrac - 1)
+              x: ramBar.width * ramBar.usedFrac
+              width: ramBar.width * ramBar.cacheFrac
               height: parent.height
-              radius: 2
-              color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.28)
-              Behavior on width { NumberAnimation { duration: 250 } }
+              radius: 6
+              color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.18)
+              Text {
+                textFormat: Text.PlainText
+                anchors.centerIn: parent
+                visible: implicitWidth + 8 <= parent.width
+                text: root.tr("ramCache")
+                color: root.dimText(0.85)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption - 1
+                font.bold: true
+              }
+              HoverHandler { id: cacheHover }
+            }
+            Item {
+              id: ramFreeArea
+              x: ramBar.width * (ramBar.usedFrac + ramBar.cacheFrac)
+              width: Math.max(0, ramBar.width - x)
+              height: parent.height
+              Text {
+                textFormat: Text.PlainText
+                anchors.centerIn: parent
+                visible: implicitWidth + 8 <= parent.width
+                text: root.tr("ramFreeSeg")
+                color: root.dimText(0.55)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption - 1
+                font.bold: true
+              }
+              HoverHandler { id: freeHover }
+            }
+            Rectangle {
+              readonly property bool onCache: cacheHover.hovered
+              visible: cacheHover.hovered || freeHover.hovered
+              y: ramBar.height + 4
+              x: ramBar.width - width
+              width: greyTip.implicitWidth + 18
+              height: 30
+              radius: 8
+              color: Color.popups.background
+              border.width: 1
+              border.color: Color.popups.border
+              Text {
+                id: greyTip
+                textFormat: Text.PlainText
+                anchors.centerIn: parent
+                text: parent.onCache
+                      ? root.trFmt("ramCacheTip", root.fmtMem(root.memFileCacheMb))
+                      : root.trFmt("ramFreeTip", root.fmtMem(Math.max(0, root.memAvailMb - root.memFileCacheMb)))
+                color: Color.popups.text
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+              }
+            }
+            Repeater {
+              // Il modello è solo il numero: i riquadri restano gli stessi a
+              // ogni lettura e le icone non sfarfallano.
+              model: root.ramSegments.length
+              delegate: Rectangle {
+                id: seg
+                required property int index
+                readonly property var d: root.ramSegments[index] || ({ name: "", cls: "", mb: 0, x: 0, w: 0, other: true })
+                x: ramBar.width * d.x
+                width: Math.max(0, ramBar.width * d.w - 2)
+                height: ramBar.height
+                radius: Math.min(6, width / 2)
+                clip: true
+                color: d.bg ? root.ramBgColors[d.tint % root.ramBgColors.length] : root.usageColor(root.memUsedPct)
+                opacity: ramBar.hovered === index ? 1 : (d.other ? 0.5 : (d.bg ? 0.95 : (index % 2 ? 0.78 : 0.94)))
+                Behavior on width { NumberAnimation { duration: 250 } }
+                Behavior on x { NumberAnimation { duration: 250 } }
+                Row {
+                  id: segRow
+                  anchors.verticalCenter: parent.verticalCenter
+                  x: seg.width >= 40 ? 5 : Math.max(0, (seg.width - 16) / 2)
+                  spacing: 4
+                  AppIcon {
+                    visible: !seg.d.other && seg.width >= 16
+                    solid: true
+                    size: Math.min(18, Math.max(14, seg.width - 4))
+                    cls: seg.d.cls
+                    name: seg.d.name
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                  Text {
+                    textFormat: Text.PlainText
+                    readonly property real room: seg.width - (seg.d.other ? 10 : 31)
+                    visible: room >= 24
+                    width: Math.min(implicitWidth, room)
+                    elide: Text.ElideRight
+                    text: seg.d.name
+                    color: Color.popups.background
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption - 1
+                    font.bold: true
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                }
+                HoverHandler {
+                  onHoveredChanged: {
+                    if (hovered) ramBar.hovered = seg.index
+                    else if (ramBar.hovered === seg.index) ramBar.hovered = -1
+                  }
+                }
+              }
+            }
+            Rectangle {
+              id: ramTip
+              readonly property var d: ramBar.hovered >= 0 ? root.ramSegments[ramBar.hovered] : null
+              visible: !!d
+              y: ramBar.height + 4
+              x: d ? Math.max(0, Math.min(ramBar.width - width, ramBar.width * (d.x + d.w / 2) - width / 2)) : 0
+              width: tipRow.implicitWidth + 18
+              height: 30
+              radius: 8
+              color: Color.popups.background
+              border.width: 1
+              border.color: Color.popups.border
+              Row {
+                id: tipRow
+                anchors.centerIn: parent
+                spacing: 6
+                AppIcon {
+                  visible: !!ramTip.d && !ramTip.d.other
+                  size: 18
+                  cls: ramTip.d ? ramTip.d.cls : ""
+                  name: ramTip.d ? ramTip.d.name : ""
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+                Text {
+                  textFormat: Text.PlainText
+                  text: ramTip.d ? ramTip.d.name + "  ·  " + root.fmtMem(ramTip.d.mb) + "  ·  "
+                                   + Math.round(ramTip.d.mb * 100 / Math.max(1, root.memTotalMb)) + "%" : ""
+                  color: Color.popups.text
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+              }
             }
           }
 
-          // Single fixed-height governor status strip (no Flow wrap, no
-          // implicitHeight=0 cache bug, hover reveals full PSI/target detail).
-          Rectangle {
-            id: govHud
-            visible: !root.prefsOpen && root.memTotalMb > 0
+          // Legenda dei processi in background presenti nella barra.
+          Flow {
+            visible: !root.prefsOpen && root.ramLegend.length > 0
             Layout.fillWidth: true
-            implicitHeight: 24
-            Layout.preferredHeight: 24
-            readonly property bool acting: root.govLimited.length > 0 || root.govNapped.length > 0
-                                           || root.govFilecacheGuard || root.govCpuBusy
-                                           || root.governorLevel !== "calm"
-            radius: Style.cornerRadius - 2
-            color: acting
-                   ? Qt.rgba(root.govTint.r, root.govTint.g, root.govTint.b, 0.10)
-                   : "transparent"
-            border.color: acting
-                          ? Qt.rgba(root.govTint.r, root.govTint.g, root.govTint.b, 0.32)
-                          : "transparent"
-            border.width: acting ? 1 : 0
-
-            RowLayout {
-              anchors.fill: parent
-              anchors.leftMargin: govHud.acting ? Style.space(8) : 2
-              anchors.rightMargin: govHud.acting ? Style.space(8) : 2
-              spacing: Style.space(6)
-
-              Rectangle {
-                Layout.preferredWidth: 7
-                Layout.preferredHeight: 7
-                radius: 3.5
-                color: root.govTint
-              }
-              Text {
-                textFormat: Text.PlainText
-                text: (!root.govEnabled || root.governorProfile === "off")
-                      ? root.tr("govLevel_off")
-                      : root.tr("govLevel_" + root.governorLevel) + " · " + root.tr("gov_" + root.governorProfile)
-                color: root.govTint
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-                font.bold: true
-              }
-              Text {
-                textFormat: Text.PlainText
-                Layout.fillWidth: true
-                text: root.govStatusSummary()
-                color: root.dimText(govHud.acting ? 0.88 : 0.65)
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-                elide: Text.ElideRight
-              }
+            spacing: Style.space(10)
+            Text {
+              textFormat: Text.PlainText
+              text: root.tr("background")
+              color: root.dimText(0.55)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption - 1
+              font.bold: true
             }
-            MouseArea {
-              id: govHudMa
-              anchors.fill: parent
-              hoverEnabled: true
-              acceptedButtons: Qt.NoButton
-            }
-            Rectangle {
-              visible: govHudMa.containsMouse
-              anchors.left: parent.left
-              anchors.top: parent.bottom
-              anchors.topMargin: 4
-              z: 20
-              width: Math.min(govTip.implicitWidth, govHud.width) + 14
-              height: govTip.implicitHeight + 10
-              radius: 5
-              color: Color.popups.background
-              border.color: Color.popups.border
-              border.width: 1
-              Text {
-                id: govTip
-                textFormat: Text.PlainText
-                anchors.centerIn: parent
-                width: Math.min(implicitWidth, govHud.width - 14)
-                text: root.govHoverDetail()
-                color: Color.popups.text
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption - 1
-                wrapMode: Text.WordWrap
+            Repeater {
+              model: root.ramLegend.length
+              delegate: Row {
+                required property int index
+                readonly property var d: root.ramLegend[index] || ({ name: "", mb: 0, tint: -1, rest: true })
+                spacing: 5
+                Rectangle {
+                  width: 9
+                  height: 9
+                  radius: 3
+                  anchors.verticalCenter: parent.verticalCenter
+                  color: parent.d.rest ? root.dimText(0.3) : root.ramBgColors[parent.d.tint % root.ramBgColors.length]
+                }
+                Text {
+                  textFormat: Text.PlainText
+                  text: parent.d.name
+                  color: Color.popups.text
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption - 1
+                }
+                Text {
+                  textFormat: Text.PlainText
+                  text: root.fmtMem(parent.d.mb)
+                  color: root.dimText(0.55)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption - 1
+                }
               }
             }
           }
@@ -2640,6 +2451,7 @@ BarWidget {
         // Scrollable + clipped so smaller cards never paint prefs over footer.
         Flickable {
           id: prefsFlick
+          KineticScroll { target: prefsFlick }
           visible: root.prefsOpen
           Layout.fillWidth: true
           Layout.fillHeight: true
@@ -2698,6 +2510,7 @@ BarWidget {
           // into ~/.config/hypr/bindings.lua. Status comes from Hyprland.
           Text {
             textFormat: Text.PlainText
+            visible: false  // macish: solo Omarchy
             width: parent.width
             text: root.tr("prefsSnippetHint")
             color: Qt.darker(Color.popups.text, 1.5)
@@ -2706,6 +2519,7 @@ BarWidget {
             wrapMode: Text.WordWrap
           }
           RowLayout {
+            visible: false  // macish: solo Omarchy
             width: parent.width
             spacing: Style.space(8)
             Text {
@@ -2736,7 +2550,7 @@ BarWidget {
           RowLayout {
             width: parent.width
             spacing: Style.space(8)
-            visible: root.launcherPathSafe
+            visible: false  // macish: solo Omarchy
             Text {
               textFormat: Text.PlainText
               Layout.fillWidth: true
@@ -2762,6 +2576,7 @@ BarWidget {
 
           // Veils over paused windows: need the window rule first.
           RowLayout {
+            visible: false  // macish: solo Omarchy
             width: parent.width
             spacing: Style.space(8)
             Text {
@@ -2799,9 +2614,9 @@ BarWidget {
               wrapMode: Text.WordWrap
             }
             Button {
-              iconText: root.pref("watchdog", true) ? root.tr("prefsOn") : root.tr("prefsOff")
+              iconText: root.pref("watchdog", false) ? root.tr("prefsOn") : root.tr("prefsOff")
               bordered: true
-              onClicked: root.setPref("watchdog", !root.pref("watchdog", true))
+              onClicked: root.setPref("watchdog", !root.pref("watchdog", false))
             }
           }
 
@@ -2847,6 +2662,7 @@ BarWidget {
 
           // Bar pill display mode (icon only / numbers / numbers+graph).
           RowLayout {
+            visible: false  // macish: il widget non sta nella barra
             width: parent.width
             spacing: Style.space(8)
             Text {
@@ -2999,100 +2815,8 @@ BarWidget {
           }
         }
 
-        // Suggestions: evidence-based hints from the engine (sleepers in
-        // swap). Capped to 2 compact rows with implicitHeight so they never
-        // break layout sizing.
-        Repeater {
-          model: (root.prefsOpen || root.activeTab !== "processes") ? [] : root.suggestions.filter(function(sg) { return sg.kind !== "pressure" && sg.kind !== "governor" }).slice(0, 2)
-          Rectangle {
-            required property var modelData
-            Layout.fillWidth: true
-            implicitHeight: sugRow.implicitHeight + Style.space(6)
-            radius: Style.cornerRadius - 2
-            color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.08)
-            RowLayout {
-              id: sugRow
-              width: parent.width - Style.space(12)
-              anchors.centerIn: parent
-              spacing: Style.space(8)
-              Text {
-                textFormat: Text.PlainText
-                Layout.fillWidth: true
-                text: "💡 " + root.sugText(modelData)
-                color: root.dimText(0.82)
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption - 1
-                elide: Text.ElideRight
-              }
-              RowBtn {
-                visible: modelData.action === "kill"
-                glyph: "\uDB80\uDD56"
-                danger: true
-                onClicked: root.action("kill", modelData)
-              }
-            }
-          }
-        }
 
-        // --- GPUs tab view (graphical multi-GPU telemetry & process table) ---
-        GpuView {
-          id: gpuView
-          visible: !root.prefsOpen && root.activeTab === "gpus"
-          Layout.fillWidth: true
-          Layout.fillHeight: true
-          gpus: root.gpusData
-          gpuProcs: root.gpuProcsData
-          gpuHistory: root.gpuHistory
-          selectedGpuId: root.selectedGpuId
-          onSelectedGpuIdChanged: if (selectedGpuId !== root.selectedGpuId) root.selectedGpuId = selectedGpuId
-          loading: root.gpuLoading
-          textColor: Color.popups.text
-          accentColor: Color.accent
-          warningColor: Color.warning
-          urgentColor: Color.urgent
-          mutedColor: Color.muted
-          bgColor: Color.popups.background
-          borderColor: Color.popups.border
-          fontFamily: Style.font.family
-          monoFamily: Style.font.family
-          iconFamily: root.iconFont
-          sampleSeconds: gpuTimer.interval / 1000
-          sampleSeq: root.gpuSampleSeq
-          historySlots: root.gpuHistSlots
-          cornerRadius: Style.cornerRadius
-          bodySize: Style.font.body
-          captionSize: Style.font.caption
-          titleSize: Style.font.subtitle
-          trFn: function(k) { return root.tr(k) }
-          fmtMemFn: function(mb) { return root.fmtMem(mb) }
-          usageColorFn: function(pct) { return root.usageColor(pct) }
-          onKillPidRequested: function(pid) {
-            if (root.engineReady && pid > 0) {
-              Quickshell.execDetached([root.binPath, "kill-pid", String(pid)])
-              settleTimer.restart()
-              Qt.callLater(function() { root.refreshGpus() })
-            }
-          }
-          onRefreshRequested: root.refreshGpus()
-        }
 
-        // --- Live Compositor FPS & Frame-Time Lab tab (zero cost when inactive) ---
-        CompositorFpsTab {
-          id: fpsTabView
-          visible: !root.prefsOpen && root.activeTab === "fps"
-          active: root.popupOpen && !root.prefsOpen && root.activeTab === "fps"
-          Layout.fillWidth: true
-          Layout.fillHeight: true
-          Layout.minimumHeight: 240
-          textColor: Color.popups.text
-          accentColor: Color.accent
-          borderColor: Color.popups.border
-          warnColor: Color.warning
-          critColor: Color.urgent
-          uiFont: Style.font.family
-          monoFont: root.iconFont
-          trFn: function(k) { return root.tr(k) }
-        }
 
         // Search + segmented quick filters, then the column titles.
         RowLayout {
@@ -3215,6 +2939,9 @@ BarWidget {
         // each 2s poll — and it scrolls natively.
         ListView {
           id: listFlick
+          KineticScroll { id: listKinetic; target: listFlick }
+          // tutte le righe pronte in anticipo: nessuna viene creata mentre si scorre
+          cacheBuffer: 4000
           visible: !root.prefsOpen && root.activeTab === "processes"
           Layout.fillWidth: true
           Layout.fillHeight: true
@@ -3541,11 +3268,10 @@ BarWidget {
 
             Repeater {
               id: bgRep
-              model: root.background
+              model: root.background.length
               Rectangle {
-                required property var modelData
-                required property int index
-                property var bg: modelData
+                                required property int index
+                property var bg: root.background[index] || ({ name: "", procs: 0, rss_mb: 0, pid: 0 })
                 width: listFlick.width
                 height: bgRow.implicitHeight + Style.space(8)
                 HoverHandler { id: bgRowHover }
@@ -3696,10 +3422,10 @@ BarWidget {
 
             Repeater {
               id: sysRep
-              model: root.system
+              model: root.system.length
               Rectangle {
-                required property var modelData
-                property var sys: modelData
+                                required property int index
+                property var sys: root.system[index] || ({ name: "", procs: 0, rss_mb: 0, pid: 0 })
                 width: listFlick.width
                 height: sysRow.implicitHeight + Style.space(8)
                 color: "transparent"
@@ -3763,107 +3489,189 @@ BarWidget {
           }
         }
 
-        // --- activity section: historical CPU/RAM (collapsible, yields on tiny windows) ---
-        Column {
-          id: activitySection
+        // Gestione automatica della memoria (il "governor"), sotto l'elenco:
+        // titolo con lo stato, sotto il dettaglio; al passaggio i dati tecnici.
+        Rectangle {
+          id: govHud
+          visible: !root.prefsOpen && root.activeTab === "processes" && root.memTotalMb > 0
           Layout.fillWidth: true
-          spacing: Style.space(4)
-          visible: root.pref("showGraphs", true) && !root.prefsOpen && root.activeTab === "processes" && popupWin.height >= 460
+          Layout.fillHeight: false
+          implicitHeight: govCol.implicitHeight + Style.space(14)
+          readonly property bool off: !root.govEnabled || root.governorProfile === "off"
+          readonly property bool acting: root.govLimited.length > 0 || root.govNapped.length > 0
+                                         || root.govFilecacheGuard || root.govCpuBusy
+                                         || root.governorLevel !== "calm"
+          radius: Style.cornerRadius - 2
+          color: acting ? Qt.rgba(root.govTint.r, root.govTint.g, root.govTint.b, 0.10)
+                        : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.04)
+          border.color: acting ? Qt.rgba(root.govTint.r, root.govTint.g, root.govTint.b, 0.32) : "transparent"
+          border.width: 1
 
-          RowLayout {
-            width: parent.width
-            spacing: Style.space(8)
-            Text {
-              textFormat: Text.PlainText
-              text: root.tr("activity")
-              color: root.dimText(0.65)
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              font.bold: true
-            }
-            // Legend: same dot + name + live value language as the GPU graph.
-            Row {
-              spacing: 5
+          Column {
+            id: govCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: Style.space(10)
+            anchors.rightMargin: Style.space(10)
+            spacing: Style.space(3)
+
+            RowLayout {
+              width: parent.width
+              spacing: Style.space(6)
               Rectangle {
-                anchors.verticalCenter: parent.verticalCenter
-                width: 7; height: 7; radius: 3.5
-                color: Color.accent
+                Layout.preferredWidth: 7
+                Layout.preferredHeight: 7
+                radius: 3.5
+                color: root.govTint
               }
               Text {
                 textFormat: Text.PlainText
-                text: "CPU"
-                color: root.dimText(0.80)
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-              }
-              Text {
-                textFormat: Text.PlainText
-                text: root.cpuNow.toFixed(0) + "%"
-                color: Color.accent
+                Layout.fillWidth: true
+                text: root.tr("govTitle")
+                color: Color.popups.text
                 font.family: Style.font.family
                 font.pixelSize: Style.font.caption
                 font.bold: true
-              }
-            }
-            Row {
-              spacing: 5
-              Rectangle {
-                anchors.verticalCenter: parent.verticalCenter
-                width: 7; height: 7; radius: 3.5
-                color: root.dimText(0.55)
+                elide: Text.ElideRight
               }
               Text {
                 textFormat: Text.PlainText
-                text: "RAM"
-                color: root.dimText(0.80)
+                text: govHud.off ? root.tr("govLevel_off")
+                                 : root.tr("govLevel_" + root.governorLevel) + " · " + root.tr("gov_" + root.governorProfile)
+                color: root.govTint
                 font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-              }
-              Text {
-                textFormat: Text.PlainText
-                text: root.memNow.toFixed(0) + "%"
-                color: root.dimText(0.80)
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
+                font.pixelSize: Style.font.caption - 1
                 font.bold: true
               }
             }
             Text {
               textFormat: Text.PlainText
-              visible: root.pref("graphDetail", false)
-              text: "· " + root.tr("cores")
-              color: root.dimText(0.45)
+              width: parent.width
+              visible: text !== ""
+              text: root.govStatusSummary()
+              color: root.dimText(govHud.acting ? 0.88 : 0.65)
               font.family: Style.font.family
               font.pixelSize: Style.font.caption - 1
-            }
-            Item { Layout.fillWidth: true; height: 1 }
-            // Detail: include per-core CPU lines (chip = cores).
-            IconBtn {
-              glyph: "\uDB83\uDEE0"
-              active: root.pref("graphDetail", false)
-              onClicked: root.setPref("graphDetail", !root.pref("graphDetail", false))
-            }
-            Button {
-              iconText: "\u25BE"  // collapse (down = expanded, like the tree rows)
-              bordered: false
-              onClicked: root.setPref("showGraphs", false)
+              wrapMode: Text.WordWrap
+              maximumLineCount: 2
+              elide: Text.ElideRight
             }
           }
-
-          ActivityGraph {
-            width: parent.width
-            spacing: Style.space(4)
-            hist: root.hist
-            sampleMs: (root.veilOwner && root.monitorsOpen) ? 1500 : 2000
-            showCores: root.pref("graphDetail", false)
-            textColor: Color.popups.text
-            accentColor: Color.accent
-            bgColor: Color.popups.background
-            showAxis: true
-            fontFamily: Style.font.family
-            labelSize: Math.max(9, Style.font.caption - 2)
+          MouseArea {
+            id: govHudMa
+            anchors.fill: parent
+            hoverEnabled: true
+            acceptedButtons: Qt.NoButton
+          }
+          Rectangle {
+            visible: govHudMa.containsMouse
+            anchors.left: parent.left
+            anchors.bottom: parent.top
+            anchors.bottomMargin: 4
+            z: 20
+            width: Math.min(govTip.implicitWidth, govHud.width) + 14
+            height: govTip.implicitHeight + 10
+            radius: 5
+            color: Color.popups.background
+            border.color: Color.popups.border
+            border.width: 1
+            Text {
+              id: govTip
+              textFormat: Text.PlainText
+              anchors.centerIn: parent
+              width: Math.min(implicitWidth, govHud.width - 14)
+              text: root.govHoverDetail()
+              color: Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption - 1
+              wrapMode: Text.WordWrap
+            }
           }
         }
+
+        // App ferme nello swap: sotto la gestione memoria, con il pulsante per
+        // chiuderle. La x nasconde l'avviso per un giorno, senza toccare l'app.
+        Repeater {
+          model: root.prefsOpen ? [] : root.suggestions.filter(function(sg) {
+            return sg.kind === "sleeper" && sg.action === "kill" && !root.sugHidden(sg.name)
+          }).slice(0, 2)
+          Rectangle {
+            id: sugCard
+            required property var modelData
+            Layout.fillWidth: true
+            Layout.fillHeight: false
+            implicitHeight: sugRow.implicitHeight + Style.space(16)
+            radius: Style.cornerRadius - 2
+            color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.04)
+
+            RowLayout {
+              id: sugRow
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.leftMargin: Style.space(10)
+              anchors.rightMargin: Style.space(8)
+              spacing: Style.space(10)
+
+              AppIcon { name: sugCard.modelData.name; size: 22 }
+              Column {
+                Layout.fillWidth: true
+                spacing: Style.space(1)
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  text: root.trFmt("sugSleeperTitle", sugCard.modelData.name, root.fmtMem(sugCard.modelData.swap_mb))
+                  color: Color.popups.text
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  elide: Text.ElideRight
+                }
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  text: root.tr("sugSleeperHint")
+                  color: root.dimText(0.65)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption - 1
+                  elide: Text.ElideRight
+                }
+              }
+              Rectangle {
+                Layout.preferredWidth: Math.min(closeLabel.implicitWidth + 24, 210)
+                Layout.preferredHeight: 28
+                radius: 14
+                color: Color.on
+                opacity: closeMa.containsMouse ? 0.85 : 1
+                Text {
+                  id: closeLabel
+                  textFormat: Text.PlainText
+                  anchors.centerIn: parent
+                  width: Math.min(implicitWidth, parent.width - 16)
+                  text: root.trFmt("sugClose", sugCard.modelData.name)
+                  color: Color.onText
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption - 1
+                  font.bold: true
+                  elide: Text.ElideRight
+                }
+                MouseArea {
+                  id: closeMa
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.action("kill", sugCard.modelData)
+                }
+              }
+              RowBtn {
+                glyph: "\uDB80\uDD56"
+                onClicked: root.hideSug(sugCard.modelData.name)
+              }
+            }
+          }
+        }
+
 
         Row {
           visible: root.frozenCount > 0
@@ -3883,60 +3691,8 @@ BarWidget {
           }
         }
 
-        // Compact bottom footer: essential shortcuts + collapsed activity stub on one row.
-        RowLayout {
-          Layout.fillWidth: true
-          Layout.fillHeight: false
-          spacing: Style.space(8)
-          Button {
-            visible: !root.pref("showGraphs", true) && !root.prefsOpen && root.activeTab === "processes" && popupWin.height >= 460
-            iconText: "▴ " + root.tr("activity")
-            bordered: false
-            onClicked: root.setPref("showGraphs", true)
-          }
-          Text {
-            textFormat: Text.PlainText
-            Layout.fillWidth: true
-            text: root.activeTab === "gpus"
-                  ? (root.gpusData.length > 1 ? root.tr("gpuKeysHintMulti") : root.tr("gpuKeysHint"))
-                  : (root.activeTab === "fps" ? root.tr("fpsKeysHint") : root.tr("keysHint"))
-            color: root.dimText(0.46)
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption - 1
-            horizontalAlignment: (!root.pref("showGraphs", true) && !root.prefsOpen && root.activeTab === "processes" && popupWin.height >= 460)
-                                 ? Text.AlignRight : Text.AlignHCenter
-            elide: Text.ElideRight
-          }
-        }
       }
 
-      // Resize grip (bottom-right corner, ABOVE the content in z-order).
-      // Drag to resize; geometry persists via cardW/cardH prefs.
-      Item {
-        width: 20
-        height: 20
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        anchors.margins: 2
-        Text {
-          textFormat: Text.PlainText
-          anchors.centerIn: parent
-          text: "◢"
-          color: resizeMa.containsMouse ? Color.popups.text : Qt.darker(Color.popups.text, 1.8)
-          font.pixelSize: 11
-        }
-        MouseArea {
-          id: resizeMa
-          anchors.fill: parent
-          hoverEnabled: true
-          acceptedButtons: Qt.NoButton
-          cursorShape: Qt.SizeFDiagCursor
-        }
-        DragHandler {
-          target: null
-          onActiveChanged: if (active) popupWin.startSystemResize(Qt.RightEdge | Qt.BottomEdge)
-        }
-      }
     }
   }
 

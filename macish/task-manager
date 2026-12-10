@@ -1,0 +1,15 @@
+#!/bin/sh
+# Apre/chiude il Task Manager (qs -c taskmanager), avviandolo se serve.
+call() { qs -c taskmanager ipc call omarchy.task-manager "$@" >/dev/null 2>&1; }
+call toggle && exit 0
+systemctl --user reset-failed task-manager.service 2>/dev/null
+# Stesso ingrandimento del testo di sistema (Impostazioni → testo).
+zoom=$(gsettings get org.gnome.desktop.interface text-scaling-factor 2>/dev/null)
+systemd-run --user --quiet --collect --unit=task-manager \
+  --setenv=QT_SCALE_FACTOR="${zoom:-1}" \
+  --setenv=QS_DISABLE_CRASH_HANDLER=1 -p OOMPolicy=continue qs -c taskmanager || exit 1
+for _ in $(seq 50); do
+  sleep 0.1
+  call open && exit 0
+done
+exit 1

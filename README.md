@@ -1,89 +1,87 @@
-# Task Manager per macish
+# Task Manager for macish
 
 <img src="macish/icons/io.github.antoniopicone.TaskManager.svg" alt="" width="96">
 
-Gestione delle attività per **macish**, una shell Quickshell su Hyprland: mostra
-quanta memoria e CPU usano le app, le mette in pausa o le chiude.
+A task manager for **macish**, a Quickshell shell on Hyprland: it shows how much
+memory and CPU your apps use, and lets you pause or close them.
 
-È un fork di [avillagran/omarchy-task-manager](https://github.com/avillagran/omarchy-task-manager)
-(v0.4.0) di Andrés Villagrán.
+It is a fork of [avillagran/omarchy-task-manager](https://github.com/avillagran/omarchy-task-manager)
+(v0.4.0) by Andrés Villagrán.
 
-## Cosa fa
+## Features
 
-- **Barra della RAM a segmenti**, un colore per app, con la legenda dei processi
-  in background.
-- **Pausa e ripresa** di un'intera app (`cgroup.freeze`): a CPU ferma, il kernel
-  può spostarne la memoria in zram/swap.
-- **Chiusura** di un'app o di un singolo processo, anche cliccando sulla sua
-  finestra.
-- **Ricerca** per nome o PID e ordinamento per colonna.
-- **Gestione automatica della memoria** (facoltativa): un servizio utente limita
-  i processi in background quando la RAM scarseggia.
-- Interfaccia in italiano, inglese, spagnolo, portoghese, francese e tedesco.
-- Scorrimento con inerzia e rimbalzo ai bordi.
+- **Segmented RAM bar**, one colour per app, with a legend for background
+  processes.
+- **Pause and resume** a whole app (`cgroup.freeze`): while it is stopped, the
+  kernel can move its memory to zram/swap.
+- **Close** an app or a single process, or kill a window by clicking on it.
+- **Search** by name or PID, and sort by column.
+- **Automatic memory management** (optional): a user service limits background
+  processes when RAM runs low.
+- Interface in English, Italian, Spanish, Portuguese, French and German.
+- Kinetic scrolling with bounce at the edges.
 
-Non serve root.
+No root required.
 
-## Requisiti
+## Requirements
 
-- Hyprland e Quickshell, con cgroup v2.
-- `python3`: basta per il motore leggero.
-- Facoltativo: Rust (`cargo`) per il motore completo, compilato in locale e senza
-  dipendenze esterne.
+- Hyprland and Quickshell, with cgroup v2.
+- `python3`: enough for the light engine.
+- Optional: Rust (`cargo`) for the full engine, built locally with no external
+  dependencies.
 
-## Installazione
+## Installation
 
 ```sh
 git clone https://github.com/antoniopicone/task-manager
 cd task-manager
-./macish/install.sh              # aggiungere --governor per la gestione automatica
+./macish/install.sh              # add --governor for automatic memory management
 ```
 
-Lo script copia l'app in `~/.config/quickshell/taskmanager/` e installa il comando
-`~/.local/bin/task-manager`, la voce di menu, le icone e il servizio.
+The script copies the app to `~/.config/quickshell/taskmanager/` and installs the
+`~/.local/bin/task-manager` command, the menu entry, the icons and the service.
 
-Restano due passaggi a mano:
+Two steps are left to do by hand:
 
-1. aggiungere a `~/.config/hypr/hyprland.lua` la regola di
-   [`macish/hyprland.lua`](macish/hyprland.lua), che apre la finestra flottante e
-   centrata;
-2. se si vuole il pulsante nel pannello rapido, inserire
-   [`macish/ControlCenter.snippet.qml`](macish/ControlCenter.snippet.qml) in
+1. add the rule in [`macish/hyprland.lua`](macish/hyprland.lua) to
+   `~/.config/hypr/hyprland.lua`, so that the window opens floating and centred;
+2. if you want a button in the quick settings panel, insert
+   [`macish/ControlCenter.snippet.qml`](macish/ControlCenter.snippet.qml) into
    `ControlCenter.qml`.
 
-## Uso
+## Usage
 
-`task-manager` apre e chiude la finestra.
+`task-manager` opens and closes the window.
 
-| Tasto | Azione |
+| Key | Action |
 |---|---|
-| `↑` `↓` | seleziona |
-| `→` `←` | apre o chiude l'albero dei processi |
-| `Invio` | porta in primo piano l'app |
-| `Spazio` o `P` | pausa / riprendi |
-| `X` o `Canc` | chiudi l'app |
-| `K` | chiudi la finestra su cui si clicca |
-| `/` | cerca |
-| `O` | impostazioni |
-| `R` | aggiorna |
-| `Esc` | chiude |
+| `↑` `↓` | select |
+| `→` `←` | expand or collapse the process tree |
+| `Enter` | focus the app |
+| `Space` or `P` | pause / resume |
+| `X` or `Del` | close the app |
+| `K` | kill the window you click on |
+| `/` | search |
+| `O` | settings |
+| `R` | refresh |
+| `Esc` | close the Task Manager |
 
-Chiusa la finestra il programma esce, a meno che non ci siano app in pausa.
+When you close the window the program exits, unless some apps are still paused.
 
-## Gestione automatica della memoria
+## Automatic memory management
 
 ```sh
-systemctl --user enable --now task-manager-governor     # attiva
-systemctl --user disable --now task-manager-governor    # disattiva
+systemctl --user enable --now task-manager-governor     # enable
+systemctl --user disable --now task-manager-governor    # disable
 ```
 
-La pausa automatica delle app avviene solo se nelle impostazioni è acceso anche
-il «Watchdog». Con carichi pesanti sulla memoria (modelli LLM, lavori sulla GPU)
-conviene il profilo prudente (*Conservative*).
+Apps are paused automatically only if "Watchdog" is also turned on in the
+settings. With memory-heavy workloads (LLMs, GPU jobs) the *Conservative* profile
+is the better choice.
 
-## Rimozione
+## Uninstall
 
-Riprendere prima le app in pausa, poi:
+Resume any paused apps first, then:
 
 ```sh
 systemctl --user disable --now task-manager-governor
@@ -95,26 +93,26 @@ rm -rf ~/.config/quickshell/taskmanager ~/.local/bin/task-manager \
 systemctl --user daemon-reload
 ```
 
-Preferenze e cache sono in `~/.local/state/omarchy-task-manager/` e
+Preferences and cache live in `~/.local/state/omarchy-task-manager/` and
 `~/.cache/omarchy-task-manager/`.
 
-## Struttura
+## Layout
 
-    shell.qml                avvio come istanza Quickshell separata
-    BarWidget.qml            finestra e logica dell'interfaccia
-    Commons/, Ui/            adattatori al posto dei moduli di Omarchy
-    KineticScroll.qml        scorrimento con inerzia
-    i18n.json                traduzioni
-    bin/                     motore Python, motore Rust e script
-    macish/                  installazione e integrazione con il desktop
-    tests/                   test del motore e dell'interfaccia
+    shell.qml                runs the app as a separate Quickshell instance
+    BarWidget.qml            window and UI logic
+    Commons/, Ui/            adapters that replace the Omarchy modules
+    KineticScroll.qml        kinetic scrolling
+    i18n.json                translations
+    bin/                     Python engine, Rust engine and scripts
+    macish/                  installation and desktop integration
+    tests/                   engine and UI tests
 
-La palette in `Commons/Color.qml` è copiata dal tema di macish: se cambia quello,
-va aggiornata. I file QML importano `QtQuick 6.11` con la versione esplicita,
-altrimenti il singleton `Color` di Qt 6.12 copre quello di `Commons`.
+The palette in `Commons/Color.qml` is copied from the macish theme: if the theme
+changes, update it too. QML files import `QtQuick 6.11` with an explicit version,
+otherwise the `Color` singleton in Qt 6.12 shadows the one in `Commons`.
 
-## Licenza e crediti
+## License and credits
 
-MIT, vedi [LICENSE](LICENSE). Il progetto originale è di
-[Andrés Villagrán](https://github.com/avillagran/omarchy-task-manager); la
-mascotte Omi è un'idea di [@tahayvr](https://github.com/tahayvr).
+MIT, see [LICENSE](LICENSE). The original project is by
+[Andrés Villagrán](https://github.com/avillagran/omarchy-task-manager); the Omi
+mascot was an idea by [@tahayvr](https://github.com/tahayvr).
